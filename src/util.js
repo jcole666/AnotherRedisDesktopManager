@@ -13,40 +13,54 @@ export default {
 
     return buf.equals(Buffer.from(buf.toString()));
   },
-  bufToString(buf, forceHex = false) {
-    // if (typeof buf == 'string') {
-    //   return buf;
-    // }
-
+  bufToString(buf, escapeBackslash = false) {
     if (!Buffer.isBuffer(buf)) {
       return buf;
     }
 
-    if (!forceHex && this.bufVisible(buf)) {
-      return buf.toString();
+    // valid UTF-8: show as text
+    if (this.bufVisible(buf)) {
+      const text = buf.toString();
+
+      // Hex view saves via xToBuffer, where '\' starts an escape.
+      // Escape every backslash so printable text round-trips.
+      if (escapeBackslash) {
+        return text.replaceAll('\\', '\\\\');
+      }
+
+      return text;
     }
 
-    return this.bufToHex(buf);
-  },
-  bufToQuotation(buf) {
-    const str = this.bufToString(buf).replaceAll('"', '\\"');
-    return `"${str}"`;
-  },
-  bufToHex(buf) {
+    // Not valid UTF-8: show byte by byte; printable ASCII stays raw.
+    // 0x5C becomes a doubled backslash so xToBuffer won't read what follows
+    // as a hex escape (#1425).
     const result = buf.toJSON().data.map((item) => {
+      if (item === 0x5c) {
+        return '\\\\';
+      }
+
       if (item >= 32 && item <= 126) {
         return String.fromCharCode(item);
       }
+
       return `\\x${item.toString(16).padStart(2, 0)}`;
     });
 
     return result.join('');
   },
+  bufToQuotation(buf) {
+    const str = this.bufToString(buf, true).replaceAll('"', '\\"');
+    return `"${str}"`;
+  },
   xToBuffer(str) {
     let result = '';
 
     for (let i = 0; i < str.length;) {
-      if (str.substr(i, 2) == '\\x') {
+      const pair = str.substr(i, 2);
+      if (pair === '\\\\') {
+        result += '5c';
+        i += 2;
+      } else if (pair === '\\x') {
         result += str.substr(i + 2, 2);
         i += 4;
       } else {
@@ -66,7 +80,7 @@ export default {
     return binary;
   },
   binaryStringToBuffer(str) {
-    const groups = str.match(/[01]{8}/g);
+    const groups = str.match(/[01]{8}/g) || [];
     const numbers = groups.map(binary => parseInt(binary, 2));
 
     return Buffer.from(new Uint8Array(numbers));
@@ -138,28 +152,34 @@ export default {
   isDeflateRaw(buf) {
     return typeof this.zippedToString(buf, 'deflateRaw') === 'string';
   },
+  // simple check to avoid round-trip
+  isPrintableText(buf) {
+    // true when the buffer has no control bytes except tab/newline/carriage-return.
+    for (let i = 0; i < buf.length; i++) {
+      const b = buf[i];
+      if (b === 0x09 || b === 0x0a || b === 0x0d) {
+        continue;
+      }
+      if (b < 0x20 || b === 0x7f) {
+        return false;
+      }
+    }
+
+    return true;
+  },
   isProtobuf(buf) {
-    // fix #859, #880, exclude number type
-    if (!isNaN(buf)) {
+    if (!buf || !buf.length) {
       return false;
     }
 
-    const { getData } = require('rawproto');
+    // Buffers that without control bytes(as str)
+    if (this.isPrintableText(buf)) {
+      return false;
+    }
 
-    try {
-      const result = getData(buf);
+    const { isProtobufWire } = require('./protobufRaw');
 
-      // fix #922 some str mismatch
-      // if (result[0]) {
-      //   const firstEle = Object.values(result[0])[0];
-      //   if (firstEle < 1e-14 || firstEle.low) {
-      //     return false;
-      //   }
-      // }
-      return !!result;
-    } catch (e) {}
-
-    return false;
+    return isProtobufWire(buf);
   },
   zippedToString(buf, type = 'unzip') {
     const zlib = require('zlib');
@@ -238,7 +258,8 @@ export default {
     });
   },
   keysToTree(keys, separator = ':', openStatus = {}, forceCut = 20000) {
-    const tree = {};
+    // use Object.create(null) instead of {} to avoid proto polluting
+    const tree = Object.create(null);
     keys.forEach((key) => {
       let currentNode = tree;
       const keyStr = this.bufToString(key);
@@ -255,7 +276,7 @@ export default {
         }
         // folder node
         else {
-          (currentNode[value] === undefined) && (currentNode[value] = {});
+          (currentNode[value] === undefined) && (currentNode[value] = Object.create(null));
         }
 
         currentNode = currentNode[value];
